@@ -443,7 +443,15 @@ SR-BCRS dense path:
   mask rank/popcount work.  Dense directly stages its complete A tile and has
   no mask restore.
 - A logical BLK_M=8 is physically padded to M=16 before restore/MMA/store;
-  this extra GPU work is timed.  BLK_M=16/32 avoids that particular padding.
+  this extra GPU work is timed. BLK_M=16/32 avoids that particular padding.
+- BLK_M=64 is a valid format design. The exact two-level column-condensed
+  dense SR-BCRS route with BLK_K=8 is available only when H100 is explicitly selected and
+  SPARSEKG_EXPERIMENTAL_M64=1, with the experimental TMA path disabled.
+  It remains experimental: racecheck warnings
+  remain unresolved, it uses ordinary m16 MMA, and it is not WGMMA or TMA.
+  Other leaves and hierarchies with M=64 are not covered by that backend.
+  Larger windows can increase zero padding and alter B gathers; compare the
+  full timed work and correctness rather than assuming 64 is faster.
 - `storage_estimate_bytes.mask < storage_estimate_bytes.dense` is a storage
   observation, not a kernel-time prediction.  Do not infer MCO is faster from
   storage alone, and never claim MCO values are FP16: this evaluation uses
@@ -1232,16 +1240,32 @@ def assess_backend_capability(
                 "atomic": atomic,
                 "params": params,
             },
-            target="sm80",
+            target=os.environ.get("SPARSEKG_TARGET_ARCH", "sm80"),
         )
     except ValueError:
         backend_plan = None
+    experimental_m64 = str(params.get("BLK_M", "")) == "64"
+    if experimental_m64 and os.environ.get("SPARSEKG_EXPERIMENTAL_TMA_A") == "1":
+        backend_plan = None
+    if experimental_m64 and backend_plan is None:
+        return {
+            "support_level": "frontend_research", "matched_profile": None,
+            "backend_format_name": None, "format_object_buildable": True,
+            "rts_derivable": rts_derivable, "execution_ready": False,
+            "reasons": ["BLK_M=64 requires explicitly enabled H100 exact dense SR-BCRS and the experimental TMA path disabled; no fallback is permitted"],
+            "required_extensions": ["enable and validate the matching H100 experimental backend"],
+        }
     if backend_plan is not None:
         canonical = backend_plan.backend.startswith("frontend_canonical_tcf_")
         reasons = list(backend_plan.notes) if canonical else [
             "semantic hierarchy matches the generalized two-level TCF-MCO SM80 backend",
             "host preprocessing implements optional row reorder and logical-to-physical padding",
         ]
+        if experimental_m64:
+            reasons = [
+                "H100-only experimental 64x8 dense SR-BCRS; ordinary m16 MMA, not WGMMA or TMA",
+                "generated kernels passed limited numerical tests; unresolved racecheck warnings require further validation",
+            ]
         if backend_plan.backend == "scalar_compact_k4_tensorcore_v1":
             reasons = [
                 "exact four-level scalar-sparsify-before-split DSL; row-major dense leaf",
@@ -1255,6 +1279,7 @@ def assess_backend_capability(
             return {
                 "support_level": "integrated_e2e",
                 "matched_profile": (
+                    "SR_BCRS_DENSE_M64_EXPERIMENTAL" if experimental_m64 else
                     "FRONTEND_CANONICAL_TCF_V1" if canonical else
                     "SCALAR_COMPACT_K4_V1" if backend_plan.backend == "scalar_compact_k4_tensorcore_v1" else "TCF_MCO_TENSORCORE_V1"
                 ),
@@ -1262,6 +1287,7 @@ def assess_backend_capability(
                 "format_object_buildable": True,
                 "rts_derivable": rts_derivable,
                 "execution_ready": True,
+                "experimental_execution": experimental_m64,
                 "reasons": reasons,
                 "required_extensions": [],
                 "backend_plan": backend_plan.to_dict(),

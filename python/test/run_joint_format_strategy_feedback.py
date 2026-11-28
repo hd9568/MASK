@@ -522,6 +522,15 @@ def build_format_feedback(
                 "BLK_M": [8, 16, 32],
                 "BLK_K": [8, 16, 32],
             },
+            "experimental_dense_m64": {
+                "enabled": (os.environ.get("SPARSEKG_TARGET_ARCH", "").lower() in {"h100", "sm90", "sm_90", "90"}
+                            and os.environ.get("SPARSEKG_EXPERIMENTAL_M64") == "1"
+                            and os.environ.get("SPARSEKG_EXPERIMENTAL_TMA_A") != "1"),
+                "BLK_M": 64,
+                "scope": "H100 exact two-level column-condensed dense SR-BCRS with BLK_K=8 only",
+                "status": "experimental; unresolved racecheck warnings; ordinary m16 MMA, not WGMMA or TMA",
+                "feature_evidence": "No 64-row probe is provided by the existing nine probes; set selected_candidate to not_applicable if no matching probe exists.",
+            },
             "guidance": (
                 "The selected DSL must pass the current executable backend and "
                 "Format-to-RTS/codegen capability checks. Research-only formats may "

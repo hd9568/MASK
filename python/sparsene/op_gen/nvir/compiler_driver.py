@@ -1430,6 +1430,29 @@ for (int iter_i = lid; iter_i < get<0>(BLK_MNK{{}}) * get<2>(BLK_MNK{{}}) / load
     )
 
 
+def _sr_bcrs_synchronous_tma_val_impl(op: NvOp) -> NvOpImpl:
+    """Experimental single-warp TMA copy; completes before this call returns.
+
+    Host ABI must provide contiguous, 16-byte aligned, padded 16x8 float tiles.
+    The raw physical payload is copied without applying a second swizzle.
+    """
+    src_name = op.inputs[0].name
+    out_name = op.outputs[0].name
+    return NvOpImpl(f'''auto& tma_barrier = *sparsene_experimental_tma_barrier();
+cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
+__syncthreads_count(1);
+int i = off_l + lc;
+if (lid == 0) {{
+    auto source_tile = {src_name}(_, _, i);
+    auto dest_tile = {out_name}(_, _, buf_idx);
+    cuda::memcpy_async(dest_tile.data().get(), source_tile.data().get(),
+                       cuda::aligned_size_t<16>(16 * 8 * sizeof(float)), tma_barrier);
+}}
+auto tma_token = tma_barrier.arrive();
+tma_barrier.wait(std::move(tma_token));
+__syncthreads_count(1);''')
+
+
 def _sr_bcrs_s2r_a_impl(op: NvOp) -> NvOpImpl:
     tile_a = op.inputs[0].name
     reg_a = op.outputs[0].name
@@ -1905,7 +1928,14 @@ def _apply_sr_bcrs_fusion(program: NvOpProgram, main_loop: ForLoopNvOp) -> None:
     _set_semantic_op(sparse_index, "G2sSparseIndexLoadOp")
 
     _inline_gen_add_index(block_val, gen_add, index_input_source=add_out)
-    block_val.impl = _sr_bcrs_sparse_val_block_impl(block_val)
+    if program.attrs.get('experimental_hopper_tma_a', False):
+        block_val.impl = _sr_bcrs_synchronous_tma_val_impl(block_val)
+        block_val.attrs['cp_async'] = False
+        for output in block_val.outputs:
+            output.attrs['cp_async'] = False
+            output.attrs['align_16'] = True
+    else:
+        block_val.impl = _sr_bcrs_sparse_val_block_impl(block_val)
     _set_semantic_op(block_val, "G2sSparseValBlockValLoadOp")
 
     _remove_op_from_body(body, gen_add)
@@ -1917,6 +1947,12 @@ def _apply_sr_bcrs_fusion(program: NvOpProgram, main_loop: ForLoopNvOp) -> None:
         "lid < get<2>(BLK_MNK{}) / 4",
     )
     b_load.impl = _hand_tcf_b_load_impl(b_load)
+    if program.attrs.get('experimental_hopper_tma_a', False):
+        # The sparse-index cp.async is issued by a subset of lanes.  Waits
+        # alone do not make those indices visible to all gather lanes.
+        b_load.impl = NvOpImpl(
+            '__syncthreads_count(1);\n' + b_load.impl.nv_src()
+        )
     mma.impl = _sr_bcrs_calculate_impl(mma)
 
     s2r_a = _find_leaf_op_by_name(program, "S2rAValLoadOp")
@@ -1935,6 +1971,14 @@ def _apply_sr_bcrs_fusion(program: NvOpProgram, main_loop: ForLoopNvOp) -> None:
         raise RuntimeError(f"SR_BCRS hand impl specialization missing leaf ops: {missing}")
     s2r_a.impl = _sr_bcrs_s2r_a_impl(s2r_a)
     s2r_b.impl = _sr_bcrs_s2r_b_impl(s2r_b)
+    if program.attrs.get('experimental_hopper_tma_a', False):
+        # Each lane waits for its own cp.async group.  The B ldmatrix reads
+        # shared data produced by other lanes, so establish CTA visibility
+        # after that wait.  The next iteration's gather-entry barrier also
+        # releases the B slot before that iteration can overwrite it.
+        s2r_b.impl = NvOpImpl(
+            '__syncthreads_count(1);\n' + s2r_b.impl.nv_src()
+        )
 
 
 def _apply_nvir_semantic_fusion(program: NvOpProgram, main_loop: ForLoopNvOp) -> bool:
@@ -2114,6 +2158,20 @@ def apply_software_pipeline_and_codegen(program: NvOpProgram, output_path: Union
     """
     自动寻找主循环，划分流水线阶段，并生成 C++ 代码。
     """
+    # The existing scheduler emits cp.async commit/wait instructions.  TMA
+    # uses mbarrier completion, so sending experimental TMA ops through this
+    # scheduler could silently compile an unsynchronized kernel.
+    from sparsene.op_gen.nvir.hopper_tma_experimental import HopperTmaStageOp
+
+    def reject_unintegrated_tma(sequence):
+        for op in sequence.ops:
+            if isinstance(op, HopperTmaStageOp):
+                raise ValueError('experimental TMA NVIR is not supported by the production pipeline')
+            body = getattr(op, 'body', None)
+            if isinstance(body, NvOpSequence):
+                reject_unintegrated_tma(body)
+
+    reject_unintegrated_tma(program.meta_op.body)
     # 1. 寻找主循环 (Main Loop)
     _fuse_load_offset_sub_div(
         program,
@@ -2178,6 +2236,10 @@ def apply_software_pipeline_and_codegen(program: NvOpProgram, output_path: Union
                     pipeline_strategy.stage_shifts,
                     len(stage_sequences),
                 )
+        if program.attrs.get('experimental_hopper_tma_a', False):
+            # Disable cross-iteration overlap until the TMA shared-slot reuse
+            # has an explicit mbarrier-aware schedule. This is diagnostic only.
+            shifts = [0] * (len(stage_sequences) - 1)
         plan = PipelinePlan(stage_sequences, shifts)
         apply_pipeline(main_loop, plan)
     else:

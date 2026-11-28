@@ -80,6 +80,7 @@ def _select_exact_backend(
     target: str = "sm80",
     tile_n: int = 64,
     max_tiles_per_execution_segment: int = 32,
+    experimental_dense_m64: bool = False,
 ) -> BackendPlan:
     """Select an executable backend for a validated Format DSL mapping."""
     levels = spec.get("levels", [])
@@ -222,7 +223,10 @@ def _select_exact_backend(
         raise ValueError("Tensor-core backend requires concrete integer BLK_M and BLK_K") from exc
     if target not in {"sm80", "a800"}:
         raise ValueError(f"Unknown target {target!r}; available target: sm80/a800")
-    if logical_m not in {8, 16, 32}:
+    if logical_m not in {8, 16, 32} and not (
+        experimental_dense_m64 and logical_m == 64 and logical_k == 8
+        and packing_mode == "column_condensed_dense"
+    ):
         raise ValueError(
             f"SM80 tensor-core backend supports logical BLK_M 8, 16, or 32, got {logical_m}"
         )
@@ -492,23 +496,35 @@ def select_backend(
     Set allow_physicalization=False when evaluating a proposed format itself.
     A fallback measures the replacement representation, not the source DSL.
     """
+    # Keep backend instruction/ABI selection distinct from the actual device.
+    # Hopper currently uses the validated SM80-compatible implementation.
+    from .target_arch import resolve_target
+    import os
+    profile = resolve_target(target)
+    backend_target = profile.backend_target
+    experimental_dense_m64 = (profile.device_arch == "sm90" and
+                              os.environ.get("SPARSEKG_EXPERIMENTAL_M64") == "1")
+    requested_m64 = str(spec.get("params", {}).get("BLK_M", "")) == "64"
+    if requested_m64 and not experimental_dense_m64:
+        raise ValueError("BLK_M=64 requires the experimental H100 dense backend")
     try:
         return _select_exact_backend(
             spec,
-            target=target,
+            target=backend_target,
             tile_n=tile_n,
             max_tiles_per_execution_segment=max_tiles_per_execution_segment,
+            experimental_dense_m64=experimental_dense_m64,
         )
     except ValueError as exact_error:
         # Preserve hierarchical inner-K semantics: a rejected multi-level
         # design must not be silently replaced with an unrelated 2-level DSL.
         nested_inner_k = len(spec.get("levels", [])) == 4 and "BLK_K_I" in spec.get("params", {})
-        if not allow_physicalization or nested_inner_k:
+        if not allow_physicalization or nested_inner_k or requested_m64:
             raise ValueError(f"exact backend rejected (physicalization disabled): {exact_error}") from exact_error
         try:
             return _select_frontend_canonical_backend(
                 spec,
-                target=target,
+                target=backend_target,
                 tile_n=tile_n,
                 max_tiles_per_execution_segment=max_tiles_per_execution_segment,
                 exact_error=exact_error,

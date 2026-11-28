@@ -94,7 +94,14 @@ def compile_one(run_dir: Path, manifest: dict[str, Any], jobs: int) -> Path:
     ]
     # H100 override is opt-in; absent environment variables preserve SM80 behavior.
     import os
-    if os.environ.get("SPARSEKG_CUDA_ARCH"):
+    target_profile = manifest.get("target_profile")
+    if target_profile:
+        selected_arch = target_profile["compiler_arch"]
+        override = os.environ.get("SPARSEKG_CUDA_ARCH")
+        if override and override != selected_arch:
+            raise ValueError("SPARSEKG_CUDA_ARCH conflicts with generated target profile")
+        configure.append(f"-DSPARSENE_CUSTOM_CUDA_ARCHITECTURES={selected_arch}")
+    elif os.environ.get("SPARSEKG_CUDA_ARCH"):
         configure.append(f"-DSPARSENE_CUSTOM_CUDA_ARCHITECTURES={os.environ['SPARSEKG_CUDA_ARCH']}")
     if os.environ.get("SPARSEKG_CUTLASS_ROOT"):
         configure.append(f"-DSPARSENE_CUTLASS_ROOT={os.environ['SPARSEKG_CUTLASS_ROOT']}")
@@ -131,7 +138,10 @@ def run_one(
     execution_policy: str = "auto",
     task_group_tiles: int = 64,
     result_label: str | None = None,
+    value_policy: str = "structural",
 ) -> dict[str, Any]:
+    if value_policy not in {"structural", "matrix"}:
+        raise ValueError("value_policy must be structural or matrix")
     dataset = manifest["dataset"]
     dataset_dir = run_dir / "datasets" / dataset
     work_dir = _work_dir(run_dir, manifest)
@@ -153,6 +163,8 @@ def run_one(
             for char in result_label
         )
         variant += f"_{safe_label}"
+    if value_policy == "matrix":
+        variant += "_matrix_values"
     result_path = work_dir / "e2e_results" / f"{variant}.json"
     run_log = work_dir / "e2e_results" / f"{variant}.log"
     result_path.parent.mkdir(parents=True, exist_ok=True)
@@ -177,6 +189,8 @@ def run_one(
     ]
     if runtime_max_tiles_per_segment is not None:
         command.extend(["--max-tiles-per-segment", str(runtime_max_tiles_per_segment)])
+    if value_policy == "matrix":
+        command.extend(["--value-policy", "matrix"])
     (work_dir / "e2e_command.json").write_text(
         json.dumps(command, indent=2) + "\n", encoding="utf-8"
     )
@@ -253,6 +267,9 @@ def write_summary(run_dir: Path, results: list[dict[str, Any]]) -> None:
                 "logical_blk_m",
                 "physical_blk_m",
                 "blk_k",
+                "logical_blk_k",
+                "logical_inner_blk_k",
+                "physical_blk_k",
                 "row_reorder",
                 "packing_mode",
                 "generated_ms",
@@ -310,6 +327,7 @@ def main() -> None:
         default="auto",
     )
     parser.add_argument("--task-group-tiles", type=int, default=64)
+    parser.add_argument("--value-policy", choices=("structural", "matrix"), default="structural")
     parser.add_argument("--skip-generate", action="store_true")
     args = parser.parse_args()
     run_dir = args.run_dir.resolve()
@@ -390,6 +408,7 @@ def main() -> None:
                 runtime_max_tiles_per_segment=args.runtime_max_tiles_per_segment,
                 execution_policy=args.execution_policy,
                 task_group_tiles=args.task_group_tiles,
+                value_policy=args.value_policy,
             )
             manifest["status"] = (
                 "validated" if payload["correctness"]["passed"] else "incorrect"

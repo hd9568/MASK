@@ -6,6 +6,7 @@ import argparse
 from dataclasses import asdict, is_dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,8 @@ from sparsene.op_gen.backend_registry import (
     select_backend,
 )
 from sparsene.op_gen.format_portfolio import select_portfolio_candidate
+from sparsene.op_gen.target_arch import resolve_target
+from sparsene.op_gen.nvir.tma_capability import inspect_packed_a_tma
 from sparsene.op_gen.computent.computent import computent_from_rts
 from sparsene.op_gen.nvir.compiler_driver import apply_software_pipeline_and_codegen
 from sparsene.op_gen.nvir.generate import generate_nvir
@@ -97,6 +100,7 @@ def lower_format_operator(
     preserve_scalar_offset_divisors: tuple[str, ...] = (),
     explicit_sequential_iteration: bool = False,
     diagnostic_program_transform=None,
+    experimental_hopper_tma_a: bool = False,
 ) -> dict[str, Any]:
     """Lower any executable Format object through the shared generated path.
 
@@ -137,6 +141,8 @@ def lower_format_operator(
     )
     if explicit_sequential_iteration:
         program.attrs["explicit_sequential_iteration"] = True
+    if experimental_hopper_tma_a:
+        program.attrs['experimental_hopper_tma_a'] = True
     if specialized_parameters:
         program.attrs["specialized_parameters"] = dict(specialized_parameters)
     if preserve_scalar_offset_divisors:
@@ -145,6 +151,8 @@ def lower_format_operator(
         diagnostic_program_transform(program)
     _write_text(ir_dir / "06_nvir_before_pipeline.txt", program)
     apply_software_pipeline_and_codegen(program, operator_path)
+    if experimental_hopper_tma_a:
+        operator_path.write_text('#include <cuda/barrier>\n#include <cuda/ptx>\n#include <utility>\n' + operator_path.read_text(encoding='utf-8'), encoding='utf-8')
     lowered_barriers = _specialize_single_warp_synchronization(operator_path)
     return {
         "operator_sha256": hashlib.sha256(operator_path.read_bytes()).hexdigest(),
@@ -173,13 +181,29 @@ def generate_one(
         run_dir, dataset
     )
     candidate = select_portfolio_candidate(spec, candidate_id)
+    target_name = os.environ.get("SPARSEKG_TARGET_ARCH", "sm80")
+    target_profile = resolve_target(target_name)
     plan = select_backend(
         candidate.spec,
-        target="sm80",
+        target=target_name,
         tile_n=tile_n,
         max_tiles_per_execution_segment=max_tiles_per_execution_segment,
         allow_physicalization=not require_exact_backend,
     )
+    experimental_tma = os.environ.get('SPARSEKG_EXPERIMENTAL_TMA_A') == '1'
+    if experimental_tma and os.environ.get('SPARSEKG_UNSAFE_TMA_DEVELOPMENT') != '1':
+        raise RuntimeError(
+            'experimental production TMA is disabled: shared-buffer lifetime '
+            'requires broader correctness and synchronization validation; '
+            'use the isolated TMA probes only'
+        )
+    if experimental_tma and not (
+        target_profile.device_arch == 'sm90'
+        and plan.backend == 'sr_bcrs_dense_tensorcore_v1'
+        and plan.packing_mode == 'column_condensed_dense'
+        and plan.physical_blk_m == 16 and plan.physical_blk_k == 8
+    ):
+        raise ValueError('experimental TMA A path requires H100 SR-BCRS dense 16x8')
     physical_spec = materialize_backend_format_spec(candidate.spec, plan)
     physical_validation = validate_format_spec(physical_spec)
     if physical_validation["status"] != "valid":
@@ -224,6 +248,7 @@ def generate_one(
             {"BLK_K_I": plan.logical_inner_blk_k}
             if plan.packing_mode == "scalar_compact_k4_dense" else None
         ),
+        experimental_hopper_tma_a=experimental_tma,
     )
     manifest = {
         "schema_version": "sparsene.operator_generation.v1",
@@ -266,6 +291,16 @@ def generate_one(
         "work_dir": str(work_dir.resolve()),
         "status": "generated",
     }
+    if "SPARSEKG_TARGET_ARCH" in os.environ:
+        manifest["target_profile"] = target_profile.to_dict()
+        if target_profile.device_arch == "sm90":
+            manifest["experimental_tma_admission"] = inspect_packed_a_tma(
+                plan.to_dict(), target_profile.device_arch
+            ).to_dict()
+    if experimental_tma:
+        manifest['experimental_tma_a'] = {'enabled': True, 'copy': 'synchronous_bulk',
+                                          'scope': 'sr_bcrs_dense_16x8',
+                                          'wgmma': False}
     manifest_path = work_dir / "generation_manifest.json"
     manifest_path.write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",

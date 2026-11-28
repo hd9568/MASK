@@ -83,6 +83,13 @@ patterns, not a classifier menu:
   offsets/padded diagonal values. Never describe these as renamed COO arrays.
 - `SR_BCRS`: column-condensed active blocks with a dense leaf; worthwhile only
   when zero padding/work inside selected blocks is sufficiently small.
+  A `BLK_M=64` design is valid and may be proposed. The exact two-level dense
+  route with BLK_K=8 can be executed only with H100 selected and
+  `SPARSEKG_EXPERIMENTAL_M64=1`, and with experimental TMA disabled; it remains experimental because racecheck
+  warnings are unresolved. It uses ordinary m16 MMA, not WGMMA or TMA.
+  Do not assume 64 is faster: assess padding, B gathers, row-window balance,
+  and measured kernel time. M64 does not imply support for other leaves or
+  hierarchies.
 - `BIT_BSR_SPADEN`: one-level sparse active fixed blocks with an MCO leaf; it
   stores active block selection rather than traversing a full dense BSR grid.
 - `scalar_compact_k4_dense`: an executable four-level dense-leaf profile.

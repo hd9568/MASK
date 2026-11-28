@@ -85,7 +85,7 @@ constexpr int kMaxTilesPerExecutionSegment = SPARSENE_MAX_TILES_PER_SEGMENT;
 constexpr int kRowReorder = SPARSENE_ROW_REORDER;
 constexpr int kPackingMode = SPARSENE_PACKING_MODE;
 
-static_assert(kLogicalM == 8 || kLogicalM == 16 || kLogicalM == 32);
+static_assert(kLogicalM == 8 || kLogicalM == 16 || kLogicalM == 32 || kLogicalM == 64);
 static_assert(kPhysicalM >= kLogicalM && kPhysicalM % 16 == 0);
 static_assert(kBlockK >= 8 && kBlockK % 8 == 0);
 static_assert(kTileN >= 8 && kTileN % 8 == 0);
@@ -100,6 +100,8 @@ struct Options {
     std::string filename;
     std::string dataset;
     std::string result_json;
+    // Keep the historical default stable; matrix values are opt-in for tests.
+    std::string value_policy = "structural";
     int n = 64;
     int warmup = 10;
     int repeat = 100;
@@ -119,6 +121,7 @@ Options parse_options(int argc, char** argv) {
         if (arg == "--filename") options.filename = value;
         else if (arg == "--dataset") options.dataset = value;
         else if (arg == "--result-json") options.result_json = value;
+        else if (arg == "--value-policy") options.value_policy = value;
         else if (arg == "--n") options.n = std::stoi(value);
         else if (arg == "--warmup") options.warmup = std::stoi(value);
         else if (arg == "--repeat") options.repeat = std::stoi(value);
@@ -131,6 +134,9 @@ Options parse_options(int argc, char** argv) {
     }
     if (options.filename.empty() || options.dataset.empty() || options.result_json.empty()) {
         throw std::runtime_error("--filename, --dataset, and --result-json are required");
+    }
+    if (options.value_policy != "structural" && options.value_policy != "matrix") {
+        throw std::runtime_error("--value-policy must be structural or matrix");
     }
     if (options.n <= 0 || options.n % kTileN != 0) {
         throw std::runtime_error("N must be positive and divisible by the generated Tile_N");
@@ -1257,7 +1263,9 @@ void write_json(
         << "  \"matrix_path\": \"" << options.filename << "\",\n"
         << "  \"shape\": {\"M\": " << m << ", \"K\": " << k
         << ", \"N\": " << options.n << ", \"nnz\": " << nnz << "},\n"
-        << "  \"value_policy\": \"deterministic_structural_values_1_to_5.v1\",\n"
+        << "  \"value_policy\": \""
+        << (options.value_policy == "matrix" ? "matrix_market_values.v1" : "deterministic_structural_values_1_to_5.v1")
+        << "\",\n"
         << "  \"format\": {\"logical_blk_m\": " << kLogicalM
         << ", \"physical_blk_m\": " << kPhysicalM
         << ", \"blk_k\": " << kBlockK
@@ -1336,7 +1344,15 @@ int main(int argc, char** argv) {
         // Follow the historical Sparsene correctness protocol while removing
         // libc-rand dependence: test the matrix structure with bounded,
         // reproducible values.  Kernel performance is independent of values.
-        for (int p = 0; p < nnz; ++p) values[p] = static_cast<float>(p % 5 + 1);
+        if (options.value_policy == "structural") {
+            for (int p = 0; p < nnz; ++p) values[p] = static_cast<float>(p % 5 + 1);
+        } else {
+            for (int p = 0; p < nnz; ++p) {
+                if (!std::isfinite(values[p])) {
+                    throw std::runtime_error("nonfinite MatrixMarket value");
+                }
+            }
+        }
         std::vector<float> b(static_cast<size_t>(k) * options.n);
         for (size_t i = 0; i < b.size(); ++i) {
             b[i] = static_cast<float>((static_cast<int>(i % 29) - 14) / 14.0);

@@ -2375,6 +2375,25 @@ __global__{launch_bounds_text} void generated_bound_task_kernel(
         task_mapped_function = self.dump_sr_bcrs_task_mapped_global_function(program)
         if task_mapped_function:
             global_function = global_function + "\n" + task_mapped_function
+        if program.attrs.get('experimental_hopper_tma_a', False):
+            # One CTA-scoped barrier, initialized once per kernel launch and
+            # reused by the compiler's sequential experimental tile schedule.
+            device_helper_functions += '''
+__device__ __forceinline__ cuda::barrier<cuda::thread_scope_block>*
+sparsene_experimental_tma_barrier() {
+    #pragma nv_diag_suppress static_var_with_dynamic_init
+    __shared__ cuda::barrier<cuda::thread_scope_block> barrier;
+    return &barrier;
+}
+'''
+            anchor = 'const int wid = tid / 32;'
+            count = global_function.count(anchor)
+            if not count:
+                raise ValueError('cannot find kernel CTA initialization for experimental TMA')
+            global_function = global_function.replace(anchor, anchor + '''
+    if (tid == 0) init(sparsene_experimental_tma_barrier(), 32);
+    __syncthreads_count(1);
+''')
         source = templates.CUDA_SOURCE_SKELETON.format(
             generated_metadata=generated_metadata,
             device_helper_functions=device_helper_functions,

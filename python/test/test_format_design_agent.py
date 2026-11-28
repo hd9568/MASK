@@ -265,6 +265,28 @@ def _novel_payload() -> dict:
 
 
 class FormatDesignAgentTest(unittest.TestCase):
+    def test_m64_capability_is_h100_opt_in_and_exact_dense_k8(self) -> None:
+        def assess(atomic="dense", k=8):
+            return assess_backend_capability(
+                format_name="M64Test", levels=_canonical_levels(),
+                atomic=_canonical_atomic(atomic), params={"BLK_M": 64, "BLK_K": k},
+                selected_candidate="not_applicable")
+
+        with patch.dict('os.environ', {'SPARSEKG_TARGET_ARCH': 'h100'}, clear=True):
+            self.assertFalse(assess()['execution_ready'])
+            with patch.dict('os.environ', {'SPARSEKG_EXPERIMENTAL_M64': '1'}):
+                result = assess()
+                self.assertTrue(result['execution_ready'])
+                self.assertTrue(result['experimental_execution'])
+                self.assertEqual(result['matched_profile'], 'SR_BCRS_DENSE_M64_EXPERIMENTAL')
+                self.assertEqual(result['backend_plan']['physical_blk_m'], 64)
+                self.assertFalse(assess('mco')['execution_ready'])
+                self.assertFalse(assess(k=16)['execution_ready'])
+                with patch.dict('os.environ', {'SPARSEKG_EXPERIMENTAL_TMA_A': '1'}):
+                    self.assertFalse(assess()['execution_ready'])
+        with patch.dict('os.environ', {'SPARSEKG_TARGET_ARCH': 'a800',
+                                     'SPARSEKG_EXPERIMENTAL_M64': '1'}, clear=True):
+            self.assertFalse(assess()['execution_ready'])
     def test_sparse_shape_does_not_supply_spmm_n(self) -> None:
         features = _features()
         features["shape"]["N"] = features["shape"]["K"]  # legacy v3 artifact
